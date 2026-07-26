@@ -8,6 +8,51 @@ const supabase = createClient(
 const OPENAI_KEY = Deno.env.get("OPENAI_API_KEY")!;
 const ANTHROPIC_KEY = Deno.env.get("ANTHROPIC_API_KEY")!;
 
+// Rate limiting configuration
+const RATE_LIMIT_WINDOW_MS = 60_000; // 1 minute
+const RATE_LIMIT_MAX_REQUESTS = 30; // 30 requests per minute
+
+async function checkRateLimit(sessionId: string): Promise<{ allowed: boolean; retryAfter?: number }> {
+  const now = Date.now();
+  const windowStart = now - RATE_LIMIT_WINDOW_MS;
+
+  const { data: recentMessages, error: countErr } = await supabase
+    .from("messages")
+    .select("created_at", { count: "exact", head: false })
+    .eq("session_id", sessionId)
+    .eq("role", "bot")
+    .gte("created_at", new Date(windowStart).toISOString());
+
+  if (countErr) {
+    console.error("Rate limit check error:", countErr);
+    return { allowed: true }; // Fail open
+  }
+
+  const requestCount = recentMessages?.length ?? 0;
+
+  if (requestCount >= RATE_LIMIT_MAX_REQUESTS) {
+    const { data: oldestMessage } = await supabase
+      .from("messages")
+      .select("created_at")
+      .eq("session_id", sessionId)
+      .eq("role", "bot")
+      .gte("created_at", new Date(windowStart).toISOString())
+      .order("created_at", { ascending: true })
+      .limit(1)
+      .single();
+
+    if (oldestMessage) {
+      const oldestTime = new Date(oldestMessage.created_at).getTime();
+      const retryAfter = Math.ceil((oldestTime + RATE_LIMIT_WINDOW_MS - now) / 1000);
+      return { allowed: false, retryAfter: Math.max(retryAfter, 1) };
+    }
+
+    return { allowed: false, retryAfter: 60 };
+  }
+
+  return { allowed: true };
+}
+
 async function embed(text: string): Promise<number[]> {
   const res = await fetch("https://api.openai.com/v1/embeddings", {
     method: "POST",
@@ -21,9 +66,45 @@ async function embed(text: string): Promise<number[]> {
   return data.data[0].embedding;
 }
 
+// CORS headers moved outside the handler — same object reused everywhere,
+// and Access-Control-Allow-Methods added (this was the missing piece)
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+
 Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") {
+    return new Response("ok", { headers: corsHeaders });
+  }
+
   try {
     const { course_id, question, session_id } = await req.json();
+
+    if (!course_id || !question || !session_id) {
+      return new Response(
+        JSON.stringify({ error: "Missing required fields: course_id, question, session_id" }),
+        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
+
+    const rateLimit = await checkRateLimit(session_id);
+    if (!rateLimit.allowed) {
+      return new Response(
+        JSON.stringify({
+          error: "Too many requests. Please wait before asking another question.",
+        }),
+        {
+          status: 429,
+          headers: {
+            ...corsHeaders,
+            "Content-Type": "application/json",
+            "Retry-After": String(rateLimit.retryAfter ?? 60),
+          },
+        }
+      );
+    }
 
     const questionEmbedding = await embed(question);
 
@@ -42,12 +123,12 @@ Deno.serve(async (req) => {
         "I don't have information about that in this course's materials. Try rephrasing, or check with your instructor.";
       await supabase.from("messages").insert({
         session_id,
-        role: "assistant",
+        role: "bot",
         content: answer,
-        was_unanswered: true,
+        sources: [],
       });
       return new Response(JSON.stringify({ answer, sources: [] }), {
-        headers: { "Content-Type": "application/json" },
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
 
@@ -80,34 +161,32 @@ Deno.serve(async (req) => {
     const claudeData = await claudeRes.json();
     const answer = claudeData.content?.[0]?.text ?? "Sorry, I couldn't generate an answer.";
 
-    // Fetch document labels for citation display
     const docIds = [...new Set(goodMatches.map((m: any) => m.document_id))];
     const { data: docs } = await supabase
       .from("documents")
-      .select("id, module_label, file_name")
+      .select("id, file_name")
       .in("id", docIds);
 
     const sources = goodMatches.map((m: any) => {
       const doc = docs?.find((d) => d.id === m.document_id);
-      return { document_id: m.document_id, label: doc?.module_label || doc?.file_name };
+      return { document_id: m.document_id, label: doc?.file_name ?? "Unknown" };
     });
 
     await supabase.from("messages").insert({
       session_id,
-      role: "assistant",
+      role: "bot",
       content: answer,
       sources,
-      was_unanswered: false,
     });
 
     return new Response(JSON.stringify({ answer, sources }), {
-      headers: { "Content-Type": "application/json" },
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (err) {
     console.error(err);
     return new Response(JSON.stringify({ error: String(err) }), {
       status: 500,
-      headers: { "Content-Type": "application/json" },
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   }
 });

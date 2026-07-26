@@ -13,6 +13,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { buttonVariants } from "@/components/ui/button";
 
 function generateAccessCode() {
   // Simple readable code, e.g. "X7K2P9"
@@ -60,9 +61,9 @@ export function CreateCourseDialog({ creatorId }: { creatorId: string }) {
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger asChild>
-        <Button>New course</Button>
-      </DialogTrigger>
+     <DialogTrigger className={buttonVariants({ variant: "default" })}>
+  New course
+</DialogTrigger>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Create a new course</DialogTitle>

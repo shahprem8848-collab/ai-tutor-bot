@@ -1,77 +1,132 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase/admin";
+import { uploadRateLimiter, getRateLimitHeaders } from "@/lib/rate-limiter";
+
+export const runtime = "nodejs";
+
+// Dynamically import pdf-parse for PDF handling
+async function extractPdfText(buffer: Buffer): Promise<string> {
+  const pdf = (await import("pdf-parse/lib/pdf-parse.js")).default;
+  const parsed = await pdf(buffer);
+  return parsed.text;
+}
+
+let currentDocumentId: string | null = null;
 
 export async function POST(req: NextRequest) {
-  const { accessCode, email, displayName } = await req.json();
+  // Rate limiting - use IP or a fallback identifier
+  const identifier =
+    req.headers.get("x-forwarded-for")?.split(",")[0] ??
+    req.headers.get("x-real-ip") ??
+    "unknown";
 
-  if (!accessCode || !email || !displayName) {
-    return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
-  }
-
-  // 1. Find the course by access code
-  const { data: course, error: courseErr } = await supabaseAdmin
-    .from("courses")
-    .select("id, title")
-    .eq("access_code", accessCode.trim())
-    .single();
-
-  if (courseErr || !course) {
+  const rateLimit = uploadRateLimiter(identifier);
+  if (!rateLimit.allowed) {
     return NextResponse.json(
-      { error: "That access code doesn't match any course." },
-      { status: 404 }
+      { error: "Too many upload requests. Please wait before trying again." },
+      {
+        status: 429,
+        headers: getRateLimitHeaders(rateLimit.retryAfter),
+      },
     );
   }
 
-  // 2. Find an existing student by email, or create a new one
-  let studentId: string;
-  const { data: existingStudent } = await supabaseAdmin
-    .from("students")
-    .select("id")
-    .eq("email", email.trim())
-    .maybeSingle();
+  const formData = await req.formData();
+  const file = formData.get("file") as File;
+  const courseId = formData.get("courseId") as string;
 
-  if (existingStudent) {
-    studentId = existingStudent.id;
-  } else {
-    const { data: newStudent, error: studentErr } = await supabaseAdmin
-      .from("students")
-      .insert({ email: email.trim(), display_name: displayName.trim() })
+  if (!file || !courseId) {
+    return NextResponse.json(
+      { error: "Missing file or courseId" },
+      { status: 400 },
+    );
+  }
+
+  try {
+    // 1. Upload file to Supabase Storage
+    const fileBuffer = Buffer.from(await file.arrayBuffer());
+    const fileName = file.name;
+    const storagePath = `${courseId}/${Date.now()}-${fileName}`;
+
+    const { error: storageErr } = await supabaseAdmin.storage
+      .from("course-documents")
+      .upload(storagePath, fileBuffer, {
+        contentType: file.type,
+        duplex: "half",
+      });
+
+    if (storageErr) throw storageErr;
+
+    // 2. Create document row in database
+    const { data: document, error: docErr } = await supabaseAdmin
+      .from("documents")
+      .insert({
+        course_id: courseId,
+        file_name: fileName,
+        storage_path: storagePath,
+        status: "processing",
+      })
       .select("id")
       .single();
-    if (studentErr || !newStudent) {
-      return NextResponse.json(
-        { error: "Couldn't create student profile." },
-        { status: 500 }
-      );
+
+    if (docErr || !document) throw docErr;
+
+    currentDocumentId = document.id;
+
+    // 3. Extract text from file
+    let extractedText: string;
+
+    if (file.type === "application/pdf") {
+      extractedText = await extractPdfText(fileBuffer);
+    } else {
+      extractedText = fileBuffer.toString("utf-8");
     }
-    studentId = newStudent.id;
+
+    // 4. Call ingest Edge Function to chunk, embed, and store
+    const { error: ingestErr } = await supabaseAdmin.functions.invoke(
+  "ingest",
+  {
+    body: {
+      document_id: document.id,
+      text: extractedText,
+    },
+  },
+);
+
+if (ingestErr) {
+  // Try to read the actual error message the Edge Function returned,
+  // since ingestErr itself only says "non-2xx status code"
+  let detailedMessage = ingestErr.message;
+  if ("context" in ingestErr && ingestErr.context instanceof Response) {
+    try {
+      const body = await ingestErr.context.json();
+      detailedMessage = body.error ?? detailedMessage;
+    } catch {
+      // response body wasn't JSON or already consumed — fall back to default message
+    }
   }
+  throw new Error(detailedMessage);
+}
 
-  // 3. Create the enrollment if it doesn't already exist
-  // (unique constraint on student_id+course_id — ignore duplicate errors)
-  await supabaseAdmin
-    .from("course_enrollments")
-    .upsert(
-      { student_id: studentId, course_id: course.id },
-      { onConflict: "student_id,course_id", ignoreDuplicates: true }
-    );
+    return NextResponse.json({
+      success: true,
+      documentId: document.id,
+      fileName,
+    });
+  } catch (err) {
+    console.error("Upload error:", err);
 
-  // 4. Create a new chat session
-  const { data: session, error: sessionErr } = await supabaseAdmin
-    .from("chat_sessions")
-    .insert({ course_id: course.id, student_id: studentId })
-    .select("id")
-    .single();
+    // Mark document as failed if we created it
+    if (currentDocumentId) {
+      await supabaseAdmin
+        .from("documents")
+        .update({ status: "failed" })
+        .eq("id", currentDocumentId);
+    }
 
-  if (sessionErr || !session) {
     return NextResponse.json(
-      { error: "Couldn't start a chat session." },
-      { status: 500 }
+      { error: `Upload failed: ${String(err)}` },
+      { status: 500 },
     );
   }
-
-  return NextResponse.json({
-    courseId: course.id,
-    sessionId: session.id,
-  });
 }

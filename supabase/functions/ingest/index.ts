@@ -38,13 +38,46 @@ async function embed(text: string): Promise<number[]> {
       input: text,
     }),
   });
+
   const data = await res.json();
+
+  if (!res.ok || !data.data || !data.data[0]) {
+    // Surface OpenAI's actual error message instead of crashing blindly
+    throw new Error(
+      `OpenAI embeddings request failed: ${data.error?.message ?? JSON.stringify(data)}`
+    );
+  }
+
   return data.data[0].embedding;
 }
 
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+
 Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") {
+    return new Response("ok", { headers: corsHeaders });
+  }
+
+  // Captured once, outside try/catch, so we can safely use it in the
+  // catch block without re-reading the request body (which throws if
+  // you try to read it twice)
+  let document_id: string | undefined;
+
   try {
-    const { document_id } = await req.json();
+    const body = await req.json();
+    document_id = body.document_id;
+    const text = body.text;
+
+    if (!document_id) {
+      return new Response(
+        JSON.stringify({ success: false, error: "Missing document_id" }),
+        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
 
     const { data: doc, error: docErr } = await supabase
       .from("documents")
@@ -53,29 +86,36 @@ Deno.serve(async (req) => {
       .single();
     if (docErr || !doc) throw new Error("Document not found");
 
-    // Download the file from storage
-    const { data: fileData, error: dlErr } = await supabase.storage
-      .from("course-materials")
-      .download(doc.storage_path);
-    if (dlErr) throw dlErr;
+    // Use pre-extracted text if provided (from the Node.js API route),
+    // otherwise fall back to downloading and extracting from storage
+    let rawText: string;
 
-    // Extract text — plain text handled directly; PDFs need pdf-parse,
-    // which is Node-only. For PDFs, run extraction in a Node API route
-    // (see Section 8) and call this function with pre-extracted text instead,
-    // or use a Deno-compatible PDF text extractor.
-    const rawText = await fileData.text();
+    if (typeof text === "string" && text.length > 0) {
+  rawText = text;
+} else {
+  const { data: fileData, error: dlErr } = await supabase.storage
+    .from("course-documents")
+    .download(doc.storage_path);
+  if (dlErr) throw dlErr;
+  rawText = await fileData.text();
+}
+
+    if (!rawText || rawText.trim().length === 0) {
+      throw new Error("Extracted text is empty — nothing to chunk or embed");
+    }
 
     const pieces = chunkText(rawText, 500, 50);
 
     for (let i = 0; i < pieces.length; i++) {
       const embedding = await embed(pieces[i]);
-      await supabase.from("chunks").insert({
+      const { error: insertErr } = await supabase.from("chunks").insert({
         document_id: doc.id,
         course_id: doc.course_id,
         content: pieces[i],
         embedding,
         chunk_index: i,
       });
+      if (insertErr) throw insertErr;
     }
 
     await supabase
@@ -84,13 +124,21 @@ Deno.serve(async (req) => {
       .eq("id", document_id);
 
     return new Response(JSON.stringify({ success: true, chunks: pieces.length }), {
-      headers: { "Content-Type": "application/json" },
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (err) {
     console.error(err);
+
+    if (document_id) {
+      await supabase
+        .from("documents")
+        .update({ status: "failed" })
+        .eq("id", document_id);
+    }
+
     return new Response(JSON.stringify({ success: false, error: String(err) }), {
       status: 500,
-      headers: { "Content-Type": "application/json" },
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   }
 });
